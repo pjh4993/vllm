@@ -4,6 +4,7 @@ import copy
 import time
 from typing import Self
 
+import vllm.envs as envs
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorProm
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.perf import PerfMetricsProm
@@ -17,6 +18,21 @@ except ImportError:
     ray_metrics = None
     ray_serve = None
 import regex as re
+
+# Counters and gauges with an update not yet pushed to Ray, keyed by id().
+_unflushed: dict[int, "RayPrometheusMetric"] = {}
+
+
+def flush_ray_metrics() -> None:
+    """Push coalesced counter increments and gauge values to Ray."""
+    pending = list(_unflushed.values())  # first-updated first
+    _unflushed.clear()
+    for metric in pending:
+        metric._flush()
+
+
+def _coalescing() -> bool:
+    return envs.VLLM_RAY_METRICS_FLUSH_INTERVAL_S > 0
 
 
 def _get_replica_id() -> str | None:
@@ -63,9 +79,16 @@ class RayPrometheusMetric:
         if self._is_labeled:
             raise ValueError("labels() cannot be called on an already-labeled metric.")
         clone = copy.copy(self)
+        clone._reset_unflushed()
         clone._tags = self._build_tags(*labels, **labelskwargs)
         clone._is_labeled = True
         return clone
+
+    def _reset_unflushed(self) -> None:
+        pass
+
+    def _flush(self) -> None:
+        pass
 
     @staticmethod
     def _get_sanitized_opentelemetry_name(name: str) -> str:
@@ -107,8 +130,22 @@ class RayGaugeWrapper(RayPrometheusMetric):
             tag_keys=tag_keys,
         )
 
+    _unflushed_value: int | float | None = None
+
     def set(self, value: int | float):
-        return self.metric.set(value, tags=self._tags)
+        if not _coalescing():
+            return self.metric.set(value, tags=self._tags)
+        # Only the last value before a flush is exported.
+        self._unflushed_value = value
+        _unflushed[id(self)] = self
+
+    def _reset_unflushed(self) -> None:
+        self._unflushed_value = None
+
+    def _flush(self) -> None:
+        if (value := self._unflushed_value) is not None:
+            self._unflushed_value = None
+            self.metric.set(value, tags=self._tags)
 
     def set_to_current_time(self):
         # ray metrics doesn't have set_to_current time, https://docs.ray.io/en/latest/_modules/ray/util/metrics.html
@@ -134,10 +171,25 @@ class RayCounterWrapper(RayPrometheusMetric):
             tag_keys=tag_keys,
         )
 
+    _unflushed_inc: int | float = 0
+
     def inc(self, value: int | float = 1.0):
         if value == 0:
             return
-        return self.metric.inc(value, tags=self._tags)
+        if not _coalescing():
+            return self.metric.inc(value, tags=self._tags)
+        if value < 0:
+            raise ValueError(f"value must be >0, got {value}")
+        self._unflushed_inc += value
+        _unflushed[id(self)] = self
+
+    def _reset_unflushed(self) -> None:
+        self._unflushed_inc = 0
+
+    def _flush(self) -> None:
+        if value := self._unflushed_inc:
+            self._unflushed_inc = 0
+            self.metric.inc(value, tags=self._tags)
 
 
 class RayHistogramWrapper(RayPrometheusMetric):
@@ -205,3 +257,23 @@ class RayPrometheusStatLogger(PrometheusStatLogger):
     _spec_decoding_cls = RaySpecDecodingProm
     _kv_connector_cls = RayKVConnectorProm
     _perf_metrics_cls = RayPerfMetricsProm
+
+    # Counter and gauge updates are coalesced (VLLM_RAY_METRICS_FLUSH_INTERVAL_S):
+    # each Ray record call costs tens of microseconds under load, and a step
+    # makes dozens of them.
+    _last_flush: float = 0.0
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        flush_ray_metrics()
+
+    def record(self, *args, **kwargs):
+        super().record(*args, **kwargs)
+        now = time.monotonic()
+        if now - self._last_flush >= envs.VLLM_RAY_METRICS_FLUSH_INTERVAL_S:
+            self._last_flush = now
+            flush_ray_metrics()
+
+    def log_engine_initialized(self):
+        super().log_engine_initialized()
+        flush_ray_metrics()

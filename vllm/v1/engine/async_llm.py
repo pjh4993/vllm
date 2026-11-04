@@ -217,6 +217,7 @@ class AsyncLLM(EngineClient):
         self._client_count = client_count
 
         self.output_handler: asyncio.Task | None = None
+        self.stats_recorder: asyncio.Task | None = None
         try:
             # Start output handler eagerly if we are in the asyncio eventloop.
             asyncio.get_running_loop()
@@ -316,6 +317,8 @@ class AsyncLLM(EngineClient):
         handler = getattr(self, "output_handler", None)
         if handler is not None:
             cancel_task_threadsafe(handler)
+        if (recorder := getattr(self, "stats_recorder", None)) is not None:
+            cancel_task_threadsafe(recorder)
 
     def get_num_unfinished_requests(self) -> int:
         return self.output_processor.get_num_unfinished_requests()
@@ -886,6 +889,21 @@ class AsyncLLM(EngineClient):
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        stats_interval = envs.VLLM_DEFERRED_STATS_INTERVAL_S
+        deferred_stats: list[dict[str, Any]] = []
+
+        async def stats_recorder():
+            # Stat loggers run here, after the sessions they would delay.
+            while True:
+                await asyncio.sleep(stats_interval)
+                batch = deferred_stats[:]
+                deferred_stats.clear()
+                for stats in batch:
+                    if logger_ref[0]:
+                        logger_ref[0].record(**stats)
+
+        if stats_interval > 0 and log_stats:
+            self.stats_recorder = asyncio.create_task(stats_recorder())
 
         async def output_handler():
             try:
@@ -937,16 +955,18 @@ class AsyncLLM(EngineClient):
 
                     output_processor.update_scheduler_stats(outputs.scheduler_stats)
 
-                    # 4) Logging.
-                    # TODO(rob): make into a coroutine and launch it in
-                    # background thread once Prometheus overhead is non-trivial.
+                    # 4) Logging, deferred off the output path if configured.
                     if logger_ref[0]:
-                        logger_ref[0].record(
+                        stats = dict(
                             engine_idx=outputs.engine_index,
                             scheduler_stats=outputs.scheduler_stats,
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+                        if stats_interval > 0:
+                            deferred_stats.append(stats)
+                        else:
+                            logger_ref[0].record(**stats)
             except Exception as e:
                 if get_elastic_ep_rank_retired() and isinstance(e, EngineDeadError):
                     logger.info(

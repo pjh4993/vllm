@@ -173,6 +173,8 @@ if TYPE_CHECKING:
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
+    VLLM_DEFERRED_STATS_INTERVAL_S: float = 0.0
+    VLLM_RAY_METRICS_FLUSH_INTERVAL_S: float = 0.1
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
     VLLM_RAY_BUNDLE_INDICES: str = ""
@@ -1519,6 +1521,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TTFT and overall throughput.
     "VLLM_V1_OUTPUT_PROC_CHUNK_SIZE": lambda: int(
         os.getenv("VLLM_V1_OUTPUT_PROC_CHUNK_SIZE", "128")
+    ),
+    # If > 0, AsyncLLM's output handler hands iteration stats to a background
+    # task that records them every this many seconds, so stat loggers never
+    # delay delivering outputs. 0 records inline after every engine step.
+    "VLLM_DEFERRED_STATS_INTERVAL_S": lambda: float(
+        os.getenv("VLLM_DEFERRED_STATS_INTERVAL_S", "0")
+    ),
+    # RayPrometheusStatLogger sums counter increments and keeps the last gauge
+    # value, pushing them to Ray at most this often. 0 records every update.
+    "VLLM_RAY_METRICS_FLUSH_INTERVAL_S": lambda: float(
+        os.getenv("VLLM_RAY_METRICS_FLUSH_INTERVAL_S", "0.1")
     ),
     # If set, vLLM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),

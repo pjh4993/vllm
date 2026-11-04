@@ -18,6 +18,7 @@ from vllm.v1.metrics.ray_wrappers import (
     RayHistogramWrapper,
     RayPrometheusMetric,
     RayPrometheusStatLogger,
+    flush_ray_metrics,
 )
 
 MODELS = [
@@ -176,6 +177,7 @@ def test_ray_counter_inc_forwards_per_child_tags():
     wrapper.labels("stop").inc()
     wrapper.labels("repetition").inc(3)
     wrapper.labels("stop").inc(0)  # zero increment must be a no-op.
+    flush_ray_metrics()
 
     # The zero-increment call should not reach the underlying metric.
     assert mock.inc.call_count == 2
@@ -200,6 +202,7 @@ def test_ray_gauge_labels_returns_independent_children_and_forwards_tags():
 
     a.set(1)
     b.set(2)
+    flush_ray_metrics()
     assert mock.set.call_args_list[0].args == (1,)
     assert mock.set.call_args_list[0].kwargs["tags"]["kind"] == "a"
     assert mock.set.call_args_list[1].args == (2,)
@@ -261,6 +264,7 @@ def test_unlabeled_inc_carries_replica_id():
     )
     mock = _install_mock_metric(wrapper)
     wrapper.inc()
+    flush_ray_metrics()
     assert mock.inc.call_args.kwargs["tags"] == {"ReplicaId": ""}
 
 
@@ -275,3 +279,58 @@ def test_double_labels_raises():
     child = wrapper.labels("stop")
     with pytest.raises(ValueError, match="already-labeled"):
         child.labels("repetition")
+
+
+def test_counter_increments_coalesce_until_flush():
+    """Increments between flushes reach Ray as one record per labeled child."""
+    wrapper = RayCounterWrapper(
+        name="vllm_test_counter_coalesce", documentation="", labelnames=["reason"]
+    )
+    mock = _install_mock_metric(wrapper)
+    stop, length = wrapper.labels("stop"), wrapper.labels("length")
+    for _ in range(5):
+        stop.inc(2)
+    length.inc()
+    assert mock.inc.call_count == 0
+
+    flush_ray_metrics()
+    totals = {c.kwargs["tags"]["reason"]: c.args[0] for c in mock.inc.call_args_list}
+    assert totals == {"stop": 10, "length": 1.0}
+
+    flush_ray_metrics()  # nothing new: no further records
+    assert mock.inc.call_count == 2
+
+
+def test_gauge_flush_exports_only_the_last_value():
+    wrapper = RayGaugeWrapper(
+        name="vllm_test_gauge_coalesce", documentation="", labelnames=None
+    )
+    mock = _install_mock_metric(wrapper)
+    for value in (3, 7, 5):
+        wrapper.set(value)
+    flush_ray_metrics()
+    assert [c.args for c in mock.set.call_args_list] == [(5,)]
+
+
+def test_labels_does_not_inherit_unflushed_updates():
+    wrapper = RayCounterWrapper(
+        name="vllm_test_counter_clone", documentation="", labelnames=["reason"]
+    )
+    mock = _install_mock_metric(wrapper)
+    child = wrapper.labels("stop")
+    child.inc(4)
+    sibling = child.__class__.labels(wrapper, "length")
+    flush_ray_metrics()
+    assert [c.args for c in mock.inc.call_args_list] == [(4,)]
+    assert sibling._unflushed_inc == 0
+
+
+def test_zero_flush_interval_records_every_update(monkeypatch):
+    monkeypatch.setenv("VLLM_RAY_METRICS_FLUSH_INTERVAL_S", "0")
+    wrapper = RayCounterWrapper(
+        name="vllm_test_counter_immediate", documentation="", labelnames=None
+    )
+    mock = _install_mock_metric(wrapper)
+    wrapper.inc(2)
+    wrapper.inc(3)
+    assert [c.args for c in mock.inc.call_args_list] == [(2,), (3,)]
