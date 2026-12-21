@@ -49,6 +49,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     MooncakeTransfer,
     ensure_mooncake_available,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+    build_embedding_namespace,
+)
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip
 
@@ -58,6 +61,10 @@ _T = TypeVar("_T")
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+    from ..mooncake_store_embedding.backend import (
+        MooncakeEmbeddingStoreBackend,
+    )
 
 _RESERVATION_REFRESH_SECONDS = _RESERVATION_TTL_SECONDS / 2
 _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
@@ -77,9 +84,10 @@ class _FanoutError(RuntimeError):
 class ECMooncakeWorker:
     """Orchestrate consumer reservations and producer push batches.
 
-    Consumers may use TP, PP, and DP. Only the first PP stage receives encoder
-    outputs, and each TP rank exposes a consecutive control port and receives
-    the same source concurrently. Producers remain unsharded and unreplicated.
+    Consumers may use TP, PCP, PP, and DP. Only the first PP stage receives
+    encoder outputs, and each PCP/TP rank exposes a consecutive control port
+    and receives the same source concurrently. Producers remain unsharded
+    and unreplicated.
     With DP, the caller must route both halves of a request to the same replica
     and pass that replica's control address to the producer.
     """
@@ -87,6 +95,17 @@ class ECMooncakeWorker:
     def __init__(self, vllm_config: VllmConfig) -> None:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
+        self._store_config = (
+            (
+                build_embedding_namespace(vllm_config),
+                config.store_max_pending_items,
+                config.store_max_pending_bytes,
+                config.store_read_buffer_bytes,
+            )
+            if config.cross_encoder_cache
+            else None
+        )
+        self._output_store: MooncakeEmbeddingStoreBackend | None = None
         self.is_producer = config.is_producer
         self.is_consumer = config.is_consumer
         self._buffer_device = config.buffer_device
@@ -104,8 +123,8 @@ class ECMooncakeWorker:
         )
         self._consumer_rank_resolved = False
         self._is_receiving_rank = True
-        self._tp_rank = 0
-        self._tp_size = 1
+        self._shard_rank = 0
+        self._shard_count = 1
         self._control_server: ConsumerControlServer | None = None
         # Worker producer
         self._producer_memory = ProducerMemoryPool(
@@ -159,20 +178,42 @@ class ECMooncakeWorker:
             return
         self._consumer_rank_resolved = True
         try:
-            from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+            from vllm.distributed.parallel_state import (
+                get_pcp_group,
+                get_pp_group,
+                get_tp_group,
+            )
 
             tp_group = get_tp_group()
-            self._tp_rank = tp_group.rank_in_group
-            self._tp_size = tp_group.world_size
+            pcp_group = get_pcp_group()
+            self._shard_rank = (
+                pcp_group.rank_in_group * tp_group.world_size + tp_group.rank_in_group
+            )
+            self._shard_count = pcp_group.world_size * tp_group.world_size
             self._is_receiving_rank = get_pp_group().is_first_rank
         except AssertionError:
             # Groups are only absent outside a distributed run, where this
             # worker is the whole consumer.
-            self._tp_rank = 0
-            self._tp_size = 1
+            self._shard_rank = 0
+            self._shard_count = 1
             self._is_receiving_rank = True
 
     def start_services(self) -> None:
+        if self._store_config is not None and self._output_store is None:
+            from ..mooncake_store_embedding.backend import (
+                MooncakeEmbeddingStoreBackend,
+            )
+            from ..mooncake_store_embedding.store_client import (
+                create_mooncake_embedding_store_client,
+            )
+
+            namespace, max_items, max_bytes, read_bytes = self._store_config
+            self._output_store = MooncakeEmbeddingStoreBackend(
+                create_mooncake_embedding_store_client(read_buffer_bytes=read_bytes),
+                namespace,
+                max_pending_items=max_items,
+                max_pending_bytes=max_bytes,
+            )
         if not self.is_consumer or self._control_server is not None:
             return
         self._resolve_consumer_rank()
@@ -192,13 +233,13 @@ class ECMooncakeWorker:
             # and takes cancellations, so it listens where the Consumer
             # advertises itself (`ec_ip`), not on every interface.
             self._control_host,
-            base_port + self._tp_rank,
+            base_port + self._shard_rank,
             self._reserve_push_destination,
             self._push_status,
             self._reservations.complete,
             self._reservations.cancel,
             self._reservations.expire,
-            peer_ports=[base_port + rank for rank in range(self._tp_size)],
+            peer_ports=[base_port + rank for rank in range(self._shard_count)],
             device=consumer_pool.device,
             drain_ready=self._reservations.drain_ready,
         )
@@ -470,6 +511,14 @@ class ECMooncakeWorker:
             tensor = encoder_cache.get(mm_hash)
             if tensor is not None:
                 self._bind_push_source(tensor, mm_hash)
+        if self._output_store is not None:
+            loaded = self._output_store.resolve_inputs(
+                metadata.store_candidates, encoder_cache, self._buffer_device
+            )
+            # Loaded entries precede the runner's new-output snapshot, so they
+            # need explicit P2P source binding here.
+            for mm_hash in loaded:
+                self._bind_push_source(encoder_cache[mm_hash], mm_hash)
 
     def _reserve_batch(self, records: list[ProducerPushRecord]) -> None:
         """Resolve independent item futures with one reserve RPC per shard."""
@@ -585,7 +634,7 @@ class ECMooncakeWorker:
                 if not spec.local:
                     # The spec's id is one shard's; cancel by transfer.
                     self._reservations.cancel(spec.transfer_id, "")
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
                 continue
             if spec.local:
                 tensor = self._consumer_memory.take_resident(
@@ -599,10 +648,21 @@ class ECMooncakeWorker:
                     logger.warning("EC Mooncake pushed load failed: %s", e)
                     tensor = None
             if tensor is None:
-                self._failed_loads.add(spec.mm_hash)
+                self._failed_loads.add(spec.transfer_id)
             else:
                 encoder_cache[spec.mm_hash] = tensor
-                self._completed_loads.add(spec.mm_hash)
+                self._completed_loads.add(spec.transfer_id)
+
+        # After the loads, so one dispatched before the finish is dropped too.
+        dropped = []
+        for mm_hash in metadata.dropped:
+            tensor = encoder_cache.get(mm_hash)
+            resident = self._consumer_memory.resident_tensor(mm_hash)
+            if tensor is not None and tensor is resident:
+                del encoder_cache[mm_hash]
+                dropped.append(mm_hash)
+        if dropped:
+            self._reservations.retire_stale(encoder_cache, dropped)
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()
@@ -851,6 +911,8 @@ class ECMooncakeWorker:
         if not self.is_producer:
             return None, None
 
+        if self._output_store is not None:
+            self._output_store.reap()
         for record in self._producer_pushes.cancel_requests(finished_req_ids):
             self._producer_pushes.submit_cancel(
                 record,
@@ -866,6 +928,8 @@ class ECMooncakeWorker:
             return
         tensor = encoder_cache[mm_hash]
         self._bind_push_source(tensor, mm_hash)
+        if self._output_store is not None:
+            self._output_store.save_output(mm_hash, tensor)
 
     def build_connector_worker_meta(self) -> ECMooncakeWorkerMetadata | None:
         if self.is_consumer and not self._is_receiving_rank:
@@ -895,6 +959,19 @@ class ECMooncakeWorker:
         self._completed_loads = set()
         self._failed_loads = set()
         return meta
+
+    def reset(self) -> None:
+        """Invalidate published ConsumerMemoryPool residents after a reset.
+
+        `reset_encoder_cache` already clears the worker encoder cache,
+        and the Scheduler expires its own records. Unleased published
+        residents are evicted at once; leased ones are marked
+        invalidated, so lookups miss, `take` refuses their stale READY
+        leases, and the entry is evicted at final lease release.
+        In-flight WRITING reservations are not cancelled. Safe to call
+        before the receive slab is prepared.
+        """
+        self._consumer_memory.invalidate_published()
 
     def close(self) -> None:
         if self._shutdown:
@@ -938,3 +1015,6 @@ class ECMooncakeWorker:
             )
         self._producer_memory.close()
         self._transfer.close()
+        if self._output_store is not None:
+            self._output_store.shutdown()
+            self._output_store = None
